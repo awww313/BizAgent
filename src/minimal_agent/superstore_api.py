@@ -11,6 +11,7 @@ import logging
 from typing import Optional
 
 from .enterprise_db import db as enterprise_db
+from .exceptions import DataNotFoundError
 from .superstore_loader import seed_superstore
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,14 @@ def superstore_overview() -> dict:
         "data": {**stats, **profit},
         "_sufficiency": "full",
     }
+
+
+def superstore_metrics(**filters) -> list[dict]:
+    """按同一组筛选条件查询订单明细指标。"""
+    _ensure_data()
+    if not enterprise_db.is_superstore_loaded():
+        raise DataNotFoundError("Superstore 数据还未加载，请稍后重试。")
+    return enterprise_db.query_superstore_metrics(**filters)
 
 
 def superstore_by_category() -> dict:

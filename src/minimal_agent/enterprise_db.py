@@ -632,16 +632,69 @@ class EnterpriseDB:
     # Superstore 数据 — 只读查询
     # ==========================================================
 
+    def query_superstore_metrics(
+        self,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        regions: tuple[str, ...] = (),
+        categories: tuple[str, ...] = (),
+        group_by: str = "total",
+        discount_threshold: float | None = None,
+    ) -> list[dict]:
+        """在同一筛选范围内汇总指标。end 为不含当天的上界。"""
+        groups = {
+            "total": None,
+            "region": "region",
+            "category": "category",
+            "month": "SUBSTR(order_date, 1, 7)",
+            "discount": "CASE WHEN discount < ? THEN 0 ELSE 1 END",
+        }
+        group = groups[group_by]
+        params = [discount_threshold] if group_by == "discount" else []
+        conditions = []
+        for operator, value in ((">=", start), ("<", end)):
+            if value is not None:
+                conditions.append(f"order_date {operator} ?")
+                params.append(value)
+        for column, values in (("region", regions), ("category", categories)):
+            if values:
+                placeholders = ", ".join("?" for _ in values)
+                conditions.append(f"{column} IN ({placeholders})")
+                params.extend(values)
+
+        bucket = f"{group} AS bucket, " if group else ""
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        grouping = "GROUP BY bucket ORDER BY bucket" if group else ""
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT {bucket}
+                       COUNT(*) AS line_count,
+                       COUNT(DISTINCT order_id) AS order_count,
+                       ROUND(SUM(sales), 2) AS total_sales,
+                       ROUND(SUM(profit), 2) AS total_profit,
+                       ROUND(100.0 * SUM(profit) / NULLIF(SUM(sales), 0), 2) AS margin_pct
+                FROM superstore_orders
+                {where}
+                {grouping}
+                """,
+                params,
+            ).fetchall()
+            return [dict(row) for row in rows if row["line_count"]]
+        finally:
+            conn.close()
+
     def get_superstore_stats(self) -> dict:
         """返回 Superstore 数据集的概览统计"""
         conn = self._get_conn()
         try:
-            total = conn.execute("SELECT COUNT(*) FROM superstore_orders").fetchone()[0]
-            if total == 0:
-                return {"total_orders": 0, "note": "Superstore 数据未加载，请先执行 seed_superstore()"}
-            date_range = conn.execute(
-                "SELECT MIN(order_date), MAX(order_date) FROM superstore_orders"
+            total, orders, first, last = conn.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT order_id), MIN(order_date), MAX(order_date) FROM superstore_orders"
             ).fetchone()
+            if total == 0:
+                return {"line_count": 0, "total_orders": 0, "note": "Superstore 数据未加载，请先执行 seed_superstore()"}
             categories = [r[0] for r in conn.execute(
                 "SELECT DISTINCT category FROM superstore_orders ORDER BY category"
             ).fetchall()]
@@ -649,8 +702,9 @@ class EnterpriseDB:
                 "SELECT DISTINCT region FROM superstore_orders ORDER BY region"
             ).fetchall()]
             return {
-                "total_orders": total,
-                "date_range": f"{date_range[0]} ~ {date_range[1]}" if date_range[0] else "",
+                "line_count": total,
+                "total_orders": orders,
+                "date_range": f"{first} ~ {last}",
                 "categories": categories,
                 "regions": regions,
             }
@@ -667,7 +721,7 @@ class EnterpriseDB:
                        ROUND(SUM(profit), 2) AS total_profit,
                        ROUND(AVG(profit / NULLIF(sales, 0)) * 100, 2) AS avg_margin_pct,
                        SUM(quantity) AS total_quantity,
-                       COUNT(*) AS order_count
+                       COUNT(DISTINCT order_id) AS order_count
                 FROM superstore_orders
                 GROUP BY category
                 ORDER BY total_sales DESC
@@ -736,7 +790,7 @@ class EnterpriseDB:
                        ROUND(SUM(profit), 2) AS total_profit,
                        ROUND(AVG(profit / NULLIF(sales, 0)) * 100, 2) AS avg_margin_pct,
                        COUNT(DISTINCT customer_id) AS customer_count,
-                       COUNT(*) AS order_count
+                       COUNT(DISTINCT order_id) AS order_count
                 FROM superstore_orders
                 GROUP BY segment
                 ORDER BY total_sales DESC
@@ -754,7 +808,7 @@ class EnterpriseDB:
                        ROUND(SUM(sales), 2) AS total_sales,
                        ROUND(SUM(profit), 2) AS total_profit,
                        SUM(quantity) AS total_quantity,
-                       COUNT(*) AS order_count
+                       COUNT(DISTINCT order_id) AS order_count
                 FROM superstore_orders
                 GROUP BY month
                 ORDER BY month
@@ -806,10 +860,12 @@ class EnterpriseDB:
             row = conn.execute("""
                 SELECT ROUND(SUM(sales), 2) AS total_sales,
                        ROUND(SUM(profit), 2) AS total_profit,
+                       ROUND(100.0 * SUM(profit) / NULLIF(SUM(sales), 0), 2) AS margin_pct,
                        ROUND(AVG(profit / NULLIF(sales, 0)) * 100, 2) AS avg_margin_pct,
                        SUM(quantity) AS total_quantity,
                        ROUND(AVG(discount), 4) AS avg_discount,
-                       COUNT(*) AS total_orders,
+                       COUNT(*) AS line_count,
+                       COUNT(DISTINCT order_id) AS total_orders,
                        COUNT(DISTINCT customer_id) AS unique_customers
                 FROM superstore_orders
             """).fetchone()
@@ -842,7 +898,7 @@ class EnterpriseDB:
         try:
             rows = conn.execute("""
                 SELECT ship_mode,
-                       COUNT(*) AS order_count,
+                       COUNT(DISTINCT order_id) AS order_count,
                        ROUND(SUM(sales), 2) AS total_sales,
                        ROUND(SUM(profit), 2) AS total_profit
                 FROM superstore_orders
@@ -862,7 +918,7 @@ class EnterpriseDB:
                        ROUND(SUM(sales), 2) AS total_sales,
                        ROUND(SUM(profit), 2) AS total_profit,
                        SUM(quantity) AS total_quantity,
-                       COUNT(*) AS order_count
+                       COUNT(DISTINCT order_id) AS order_count
                 FROM superstore_orders
                 GROUP BY year
                 ORDER BY year

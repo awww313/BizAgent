@@ -34,6 +34,7 @@ import uuid
 import base64
 import logging
 import sys
+from threading import Lock
 
 # 确保能找到 src/ 下的包
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
@@ -85,6 +86,7 @@ app.mount("/charts", StaticFiles(directory=_charts_dir), name="charts")
 # 会话管理
 # ============================================================
 sessions: dict[str, BizAgent] = {}
+_sessions_lock = Lock()
 
 API_KEY = os.getenv("DEEPSEEK_API_KEY")
 BASE_URL = os.getenv("DEEPSEEK_BASE_URL")
@@ -97,15 +99,17 @@ def get_or_create_agent(session_id: str = None, enable_persistence: bool = False
     """获取或创建会话对应的 BizAgent 实例"""
     if not session_id:
         session_id = uuid.uuid4().hex[:12]
-    if session_id not in sessions:
-        agent = BizAgent(
-            API_KEY, BASE_URL,
-            session_id=session_id,
-            enable_persistence=enable_persistence,
-        )
-        sessions[session_id] = agent
-        logger.info("[Session] 创建新会话: %s (persist=%s)", session_id, enable_persistence)
-    return session_id, sessions[session_id]
+    with _sessions_lock:
+        agent = sessions.get(session_id)
+        if agent is None:
+            agent = BizAgent(
+                API_KEY, BASE_URL,
+                session_id=session_id,
+                enable_persistence=enable_persistence,
+            )
+            sessions[session_id] = agent
+            logger.info("[Session] 创建新会话: %s (persist=%s)", session_id, enable_persistence)
+        return session_id, agent
 
 
 # ============================================================
@@ -290,7 +294,6 @@ def chat(req: ChatRequest):
             result = agent.chat_smart(message)
 
         elif req.mode == "analysis":
-            agent.reset_conversation()
             result = agent.chat_with_analysis(message, generate_chart=req.generate_chart)
 
         else:

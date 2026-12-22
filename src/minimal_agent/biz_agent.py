@@ -16,6 +16,8 @@ import re
 import inspect
 import logging
 import time
+from dataclasses import asdict
+from threading import Lock
 from typing import Optional
 
 import requests
@@ -33,6 +35,7 @@ from .response_builder import build_clarifying_response, attach_confidence_warni
 from .superstore_api import SUPERSTORE_TOOL_DEFINITIONS, SUPERSTORE_FUNCTION_MAP
 from .superstore_analysis import auto_analyze_superstore
 from .superstore_loader import seed_superstore
+from .superstore_query import QueryScopeError, SuperstoreQuery, execute_query, resolve_query
 from .exceptions import (
     AgentError,
     ModelCallError,
@@ -145,6 +148,9 @@ class BizAgent:
         self._tracker: Optional[TaskTracker] = None
         self._intent_engine = IntentEngine()
         self.role = role
+        self._query_lock = Lock()
+        self._query_scope: SuperstoreQuery | None = None
+        self._query_scope_loaded = False
 
     def _resolve_tools(self, default_tools: list) -> list:
         """根据 data_source 选择工具集"""
@@ -187,6 +193,68 @@ class BizAgent:
             session_store.save_messages(self.session_id, messages, task_id=task_id)
         except Exception as e:
             logger.warning("[Persist] 保存消息失败: %s", e)
+
+    def _load_query_scope(self) -> SuperstoreQuery | None:
+        if not self._query_scope_loaded and self._enable_persistence:
+            session = session_store.get_session(self.session_id)
+            try:
+                metadata = json.loads(session["metadata"] or "{}") if session else {}
+                scope = metadata.get("superstore_query")
+                if scope:
+                    self._query_scope = SuperstoreQuery(**scope)
+            except (AttributeError, TypeError, ValueError):
+                logger.warning("[Superstore] 无法读取已保存的查询条件")
+        self._query_scope_loaded = True
+        return self._query_scope
+
+    def _save_query_scope(self, scope: SuperstoreQuery | None) -> None:
+        self._query_scope = scope
+        self._query_scope_loaded = True
+        if self._enable_persistence:
+            session_store.update_session_metadata(
+                self.session_id, {"superstore_query": asdict(scope) if scope else None}
+            )
+
+    def _try_superstore_query(
+        self, user_input: str, mode: str, generate_chart: bool = False
+    ) -> dict | None:
+        if self.data_source != "superstore":
+            return None
+        start = time.perf_counter()
+        with self._query_lock:
+            previous = self._load_query_scope()
+            try:
+                scope = resolve_query(user_input, previous)
+            except ValueError as err:
+                answer = str(err) if isinstance(err, QueryScopeError) else "无法识别日期范围，请检查年份、月份或日期。"
+                result = {"status": "success", "data": {"answer": answer, "query_status": "needs_clarification"}}
+            else:
+                if scope is None:
+                    if previous is not None:
+                        self._save_query_scope(None)
+                    return None
+                try:
+                    result = execute_query(scope, generate_chart)
+                except DataNotFoundError as err:
+                    result = {"status": "success", "data": {"answer": str(err), "query_status": "unavailable"}}
+                else:
+                    self._save_query_scope(scope)
+
+            answer = result["data"]["answer"]
+            query_status = result["data"]["query_status"]
+            self._save_messages_to_store([
+                {"role": "user", "content": user_input},
+                {"role": "assistant", "content": json.dumps(result, ensure_ascii=False)},
+            ])
+            if self._enable_persistence:
+                session_store.save_eval_log(
+                    session_id=self.session_id, mode=mode, user_input=user_input[:200],
+                    intent="superstore_scoped_query",
+                    latency_ms=int((time.perf_counter() - start) * 1000),
+                    status="success" if query_status == "complete" else query_status,
+                    model_response=answer[:500],
+                )
+            return result
 
     def _build_data_context(self) -> str:
         """构建企业数据上下文，注入到系统 Prompt 中"""
@@ -515,11 +583,14 @@ class BizAgent:
                     rows = [f"{i.get('product_name','?')[:20]}: {i.get('total_sales',0):.1f} 美元（利润 {i.get('total_profit',0):.1f}）" for i in items[:5]]
                     parts.append(f"{label}排名：\n" + "\n".join(rows))
             # superstore_overview
-            for key in ("total_sales", "total_profit", "avg_margin_pct", "avg_margin", "total_orders", "total_customers"):
+            rate_key = "margin_pct" if "margin_pct" in data else "avg_margin_pct" if "avg_margin_pct" in data else "avg_margin"
+            for key in ("total_sales", "total_profit", rate_key, "line_count", "total_orders", "total_customers"):
                 if key in data:
                     v = data[key]
-                    label_map = {"total_sales": "总销售额", "total_profit": "总利润", "avg_margin_pct": "平均利润率", "avg_margin": "平均利润率", "total_orders": "订单总数", "total_customers": "客户总数"}
-                    label = label_map.get(key, key)
+                    label_map = {"total_sales": "总销售额", "total_profit": "总利润", "margin_pct": "利润率（总利润÷总销售额）", "avg_margin_pct": "明细平均利润率", "avg_margin": "平均利润率", "line_count": "明细条数", "total_orders": "订单总数", "total_customers": "客户总数"}
+                    label = label_map[key]
+                    if v is not None and key in ("margin_pct", "avg_margin_pct"):
+                        v = f"{v}%"
                     parts.append(f"{label}：{v}")
             # superstore_by_state
             if "states" in data:
@@ -656,6 +727,9 @@ class BizAgent:
           - 快速响应，适合日常简单查询
         """
         self._ensure_session()
+        scoped_result = self._try_superstore_query(user_input, "quick")
+        if scoped_result is not None:
+            return scoped_result
 
         # 懒初始化 ContextManager
         if not hasattr(self, "_quick_ctx") or self._quick_ctx is None:
@@ -670,6 +744,8 @@ class BizAgent:
                     "2. 你可以调用数据接口查询各类别、区域、客户群的销售额、利润、销量等数据。\n"
                     "3. 根据查询到的真实数据回答用户问题，数据如有不确定，明确说明。\n"
                     "4. 禁止使用 Markdown 标记（如 **、*、# 等），不要包含技术性描述。\n"
+            "金额单位为美元。avg_margin_pct 是明细利润率的算术平均值，"
+            "margin_pct 才是总利润除以总销售额。总利润为正时不能称该区域整体亏损。\n"
                     "5. 不要使用表情符号。\n"
                     "6. 回答应简短直接，适合快速阅读。"
                 )
@@ -1197,6 +1273,9 @@ class BizAgent:
             }
         """
         self._ensure_session()
+        scoped_result = self._try_superstore_query(user_input, "analysis", generate_chart)
+        if scoped_result is not None:
+            return scoped_result
         logger.info("[AnalysisMode] 输入: %s", user_input[:80])
 
         return self._chat_with_superstore_analysis(
@@ -1617,6 +1696,9 @@ API 查询结果：
 
     def reset_conversation(self):
         """重置对话历史、追踪器和意图引擎状态"""
+        with self._query_lock:
+            if self._load_query_scope() is not None:
+                self._save_query_scope(None)
         if hasattr(self, "_ctx_mgr") and self._ctx_mgr is not None:
             self._ctx_mgr.reset()
             self._ctx_mgr = None
